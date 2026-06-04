@@ -358,3 +358,123 @@ class TestProviderRateLimiter:
 
         assert nim.is_blocked() is True
         assert openrouter.is_blocked() is False
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_retries_on_5xx_httpx(self):
+        """HTTP 502/503/504 errors are retried by default."""
+        import httpx
+        from httpx import Request, Response
+
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=60)
+
+        call_count = 0
+
+        async def fail_then_ok():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                r = Response(502, request=Request("POST", "http://x"), text="bad")
+                raise httpx.HTTPStatusError(
+                    "Bad Gateway", request=r.request, response=r
+                )
+            return "ok"
+
+        result = await limiter.execute_with_retry(
+            fail_then_ok, max_retries=2, base_delay=0.01, max_delay=0.1, jitter=0
+        )
+        assert result == "ok"
+        assert call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_retries_on_504(self):
+        """HTTP 504 (Gateway Timeout) is retried."""
+        import httpx
+        from httpx import Request, Response
+
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=60)
+
+        call_count = 0
+
+        async def fail_then_ok():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                r = Response(504, request=Request("POST", "http://x"), text="timeout")
+                raise httpx.HTTPStatusError(
+                    "Gateway Timeout", request=r.request, response=r
+                )
+            return "ok"
+
+        result = await limiter.execute_with_retry(
+            fail_then_ok, max_retries=2, base_delay=0.01, max_delay=0.1, jitter=0
+        )
+        assert result == "ok"
+        assert call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_retries_on_internal_server_error(self):
+        """openai.InternalServerError (500) is retried."""
+        import openai
+        from httpx import Request, Response
+
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=60)
+
+        call_count = 0
+
+        async def fail_then_ok():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise openai.InternalServerError(
+                    "Internal Server Error",
+                    response=Response(500, request=Request("POST", "http://x")),
+                    body={},
+                )
+            return "ok"
+
+        result = await limiter.execute_with_retry(
+            fail_then_ok, max_retries=2, base_delay=0.01, max_delay=0.1, jitter=0
+        )
+        assert result == "ok"
+        assert call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_5xx_exhaust_retries_raises(self):
+        """5xx errors raise after exhausting retries."""
+        import httpx
+        from httpx import Request, Response
+
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=60)
+
+        async def always_fail():
+            r = Response(503, request=Request("POST", "http://x"), text="slow")
+            raise httpx.HTTPStatusError(
+                "Service Unavailable", request=r.request, response=r
+            )
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await limiter.execute_with_retry(
+                always_fail, max_retries=2, base_delay=0.01, max_delay=0.1, jitter=0
+            )
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_5xx_can_be_disabled(self):
+        """retry_on_5xx=False disables 5xx retries."""
+        import httpx
+        from httpx import Request, Response
+
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=60)
+
+        async def fail_502():
+            r = Response(502, request=Request("POST", "http://x"), text="bad")
+            raise httpx.HTTPStatusError("Bad Gateway", request=r.request, response=r)
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await limiter.execute_with_retry(
+                fail_502,
+                max_retries=2,
+                base_delay=0.01,
+                max_delay=0.1,
+                jitter=0,
+                retry_on_5xx=False,
+            )

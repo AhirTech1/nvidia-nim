@@ -201,12 +201,14 @@ class GlobalRateLimiter:
         base_delay: float = 2.0,
         max_delay: float = 60.0,
         jitter: float = 1.0,
+        retry_on_5xx: bool = True,
         **kwargs: Any,
     ) -> Any:
-        """Execute an async callable with rate limiting and retry on 429.
+        """Execute an async callable with rate limiting and retry on 429 and 5xx.
 
         Waits for the proactive limiter before each attempt. On 429, applies
-        exponential backoff with jitter before retrying.
+        exponential backoff with jitter before retrying. Optionally retries
+        transient 5xx errors (502, 503, 504) with backoff.
 
         Args:
             fn: Async callable to execute.
@@ -214,6 +216,7 @@ class GlobalRateLimiter:
             base_delay: Base delay in seconds for exponential backoff.
             max_delay: Maximum delay cap in seconds.
             jitter: Maximum random jitter in seconds added to each delay.
+            retry_on_5xx: Retry on 502, 503, 504 errors (default True).
 
         Returns:
             The result of the callable.
@@ -244,24 +247,56 @@ class GlobalRateLimiter:
                 )
                 self.set_blocked(delay)
                 await asyncio.sleep(delay)
-            except httpx.HTTPStatusError as e:
-                if e.response.status_code != 429:
-                    raise
+            except openai.InternalServerError as e:
                 last_exc = e
-                if attempt >= max_retries:
+                if not retry_on_5xx or attempt >= max_retries:
                     logger.warning(
-                        f"HTTP 429 retry exhausted after {max_retries} retries"
+                        f"Internal server error, retry exhausted after {attempt}/{max_retries + 1} attempts"
                     )
                     break
 
                 delay = min(base_delay * (2**attempt), max_delay)
                 delay += random.uniform(0, jitter)
                 logger.warning(
-                    f"HTTP 429 from upstream, attempt {attempt + 1}/{max_retries + 1}. "
+                    f"Internal server error, attempt {attempt + 1}/{max_retries + 1}. "
                     f"Retrying in {delay:.1f}s..."
                 )
-                self.set_blocked(delay)
                 await asyncio.sleep(delay)
+            except httpx.HTTPStatusError as e:
+                status = e.response.status_code
+                if status == 429:
+                    last_exc = e
+                    if attempt >= max_retries:
+                        logger.warning(
+                            f"HTTP 429 retry exhausted after {max_retries} retries"
+                        )
+                        break
+
+                    delay = min(base_delay * (2**attempt), max_delay)
+                    delay += random.uniform(0, jitter)
+                    logger.warning(
+                        f"HTTP 429 from upstream, attempt {attempt + 1}/{max_retries + 1}. "
+                        f"Retrying in {delay:.1f}s..."
+                    )
+                    self.set_blocked(delay)
+                    await asyncio.sleep(delay)
+                elif retry_on_5xx and status in (502, 503, 504):
+                    last_exc = e
+                    if attempt >= max_retries:
+                        logger.warning(
+                            f"HTTP {status} retry exhausted after {max_retries} retries"
+                        )
+                        break
+
+                    delay = min(base_delay * (2**attempt), max_delay)
+                    delay += random.uniform(0, jitter)
+                    logger.warning(
+                        f"HTTP {status} from upstream, attempt {attempt + 1}/{max_retries + 1}. "
+                        f"Retrying in {delay:.1f}s..."
+                    )
+                    await asyncio.sleep(delay)
+                else:
+                    raise
 
         assert last_exc is not None
         raise last_exc
